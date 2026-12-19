@@ -2,86 +2,75 @@ trigger:
   branches:
     include:
       - docker-container-testing
-
-variables:
-- group: bookshelf-api-secrets-aca
+      - feature/testing-idempotency
 
 pool:
   vmImage: ubuntu-latest
 
 stages:
-
-# ==========================
-# Build & Push Image
-# ==========================
-- stage: Build
-  displayName: Build and Push Image
-
+- stage: Test
   jobs:
-  - job: Build
-
+  - job: Verify
     steps:
+    - task: UseDotNet@2
+      inputs:
+        packageType: sdk
+        version: '9.x'
+    - task: DotNetCoreCLI@2
+      displayName: Test API and SQL Server migrations
+      inputs:
+        command: test
+        projects: book-shelf-api.sln
+        arguments: '--configuration Release --collect:"XPlat Code Coverage"'
+        publishTestResults: true
+      env:
+        RUN_SQL_TESTS: '1'
+    - task: PublishCodeCoverageResults@2
+      inputs:
+        summaryFileLocation: '$(Agent.TempDirectory)/**/coverage.cobertura.xml'
 
-      - task: Docker@2
-        displayName: Build and Push Web Image
-        inputs:
-          command: buildAndPush
-          repository: bookshelf-api
-          dockerfile: 'Dockerfile'
-          containerRegistry: 'vn-sc-acr-bookshelf'
-          tags: |
-            latest
-            $(Build.BuildId)
+- stage: Build
+  dependsOn: Test
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/docker-container-testing'))
+  jobs:
+  - job: Push
+    steps:
+    - task: Docker@2
+      inputs:
+        command: buildAndPush
+        repository: bookshelf-api
+        dockerfile: Dockerfile
+        containerRegistry: vn-sc-acr-bookshelf
+        tags: '$(Build.BuildId)'
 
-# ==========================
-# Run ACA Migration Job
-# ==========================
 - stage: Migrate
-  displayName: Run ACA Migration Job
-
   dependsOn: Build
-
+  condition: and(succeeded(), eq(dependencies.Build.result, 'Succeeded'))
   jobs:
   - job: RunMigration
-
+    timeoutInMinutes: 15
     steps:
-
     - task: AzureCLI@2
-      displayName: Start Migration Job
-
       inputs:
-        azureSubscription: 'Book-App-Connection'
-        scriptType: pscore
-        scriptLocation: inlineScript
+        azureSubscription: Book-App-Connection
+        scriptType: bash
+        scriptLocation: scriptPath
+        scriptPath: scripts/migrate-aca.sh
+        arguments: 'bookshelfacr2026.azurecr.io/bookshelf-api:$(Build.BuildId)'
 
-        inlineScript: |
-
-          az containerapp job start `
-            --name bookshelf-db-migration-v2 `
-            --resource-group rg-bookshelf-aca-dev
-# ==========================
-# Deploy ACA
-# ==========================
 - stage: Deploy
-  displayName: Deploy to ACA
-
-  dependsOn: Build
-
+  dependsOn: Migrate
+  condition: and(succeeded(), eq(dependencies.Migrate.result, 'Succeeded'))
   jobs:
-  - job: Deploy
-
+  - job: DeployApi
     steps:
-
     - task: AzureCLI@2
-      displayName: Deploy API ACA
-
       inputs:
-        azureSubscription: 'Book-App-Connection'
-        scriptType: pscore
+        azureSubscription: Book-App-Connection
+        scriptType: bash
         scriptLocation: inlineScript
-
         inlineScript: |
-          az containerapp update `
-            --name bookshelf-api-app-v2 `
-            --resource-group rg-bookshelf-aca-dev `
-            --image bookshelfacr2026.azurecr.io/bookshelf-api:$(Build.BuildId)
+          set -euo pipefail
+          az containerapp update --name bookshelf-api-app-v2 \
+            --resource-group rg-bookshelf-aca-dev \
+            --image bookshelfacr2026.azurecr.io/bookshelf-api:$(Build.BuildId) --output none

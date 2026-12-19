@@ -21,12 +21,15 @@ builder.Services.AddEndpointsApiExplorer();
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
                        ?? throw new InvalidOperationException("DefaultConnection is missing.");
 
-builder.Services.AddDbContext<ApplicationDbContext>(options =>
+var runMigrations = builder.Configuration.GetValue<bool>("RunMigrations");
+builder.Services.AddDbContext<ApplicationDbContext>((services, options) =>
 {
     options.UseSqlServer(connectionString, sqlServerOptions =>
     {
         sqlServerOptions.EnableRetryOnFailure();
     });
+    if (runMigrations)
+        SeedData.Configure(options, services, builder.Configuration);
 });
 
 builder.Services
@@ -131,27 +134,7 @@ if (app.Environment.IsDevelopment())
     app.MapOpenApi();
 }
 
-// var healthEndpoint = async Task<IResult> (ApplicationDbContext dbContext) =>
-// {
-    
-//     //  var databaseOnline = await dbContext.Database.CanConnectAsync();
-//     var databaseOnline = true;
-//     var payload = new HealthResponse(
-//         databaseOnline ? "healthy" : "degraded",
-//         "BookShelf.Api",
-//         DateTime.UtcNow,
-//         new HealthChecks(
-//             new HealthCheckResult("healthy"),
-//             new HealthCheckResult(databaseOnline ? "healthy" : "unreachable")
-//         )
-//     );
-
-//     return Results.Json(
-//         payload,
-//         statusCode: databaseOnline ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable
-//     );
-// };
- app.MapGet("/live", () => Results.Ok("alive"));
+app.MapGet("/live", () => Results.Ok("alive"));
 
 app.MapGet("/health", () =>
 {
@@ -162,61 +145,13 @@ app.MapGet("/health", () =>
         timestampUtc = DateTime.UtcNow
     });
 });
-app.MapGet("/health/db", async (ApplicationDbContext dbContext) =>
-{
-    try
-    {
-        await dbContext.Database.OpenConnectionAsync();
+static async Task<IResult> DatabaseHealth(ApplicationDbContext db) =>
+    await db.Database.CanConnectAsync()
+        ? Results.Ok(new { status = "healthy" })
+        : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 
-        var connection = dbContext.Database.GetDbConnection();
-
-        return Results.Ok(new
-        {
-            status = "healthy",
-            database = "reachable",
-            server = connection.DataSource,
-            databaseName = connection.Database,
-            timestampUtc = DateTime.UtcNow
-        });
-    }
-    catch (Exception ex)
-    {
-        return Results.Json(
-            new
-            {
-                status = "error",
-                exceptionType = ex.GetType().FullName,
-                message = ex.Message,
-                innerException = ex.InnerException?.ToString(),
-                stack =ex.StackTrace,
-                timestampUtc = DateTime.UtcNow
-            },
-            statusCode: 500
-        );
-    }
-});
-app.MapGet("/health/db/details", async (
-    ApplicationDbContext dbContext) =>
-{
-    try
-    {
-        await dbContext.Database.OpenConnectionAsync();
-
-        return Results.Ok(new
-        {
-            status = "healthy",
-            server = dbContext.Database.GetDbConnection().DataSource,
-            database = dbContext.Database.GetDbConnection().Database
-        });
-    }
-    catch(Exception ex)
-    {
-        return Results.Problem(
-            title: "Database connection failed",
-            detail: ex.Message,
-            statusCode: 500);
-    }
-});
+app.MapGet("/health/db", DatabaseHealth);
+app.MapGet("/health/db/details", DatabaseHealth);
 
 app.UseHttpsRedirection();
 app.UseCors("Frontend");
@@ -225,61 +160,14 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 
-
-// var runMigrations = builder.Configuration.GetValue<bool>    ("RunMigrations");  #####=====replacing this caa_job fpr migration
-
-// if (runMigrations)
-// {
-//     using var scope = app.Services.CreateScope();
-
-//     var services = scope.ServiceProvider;
-//     var dbContext = services.GetRequiredService<ApplicationDbContext>();
-
-//     await dbContext.Database.MigrateAsync();
-//     await SeedData.InitializeAsync(
-//         services,
-//         builder.Configuration);
-// }
-
-var runMigrations = builder.Configuration.GetValue<bool>("RunMigrations");
-
 if (runMigrations)
 {
-    app.Logger.LogInformation("Migration mode enabled.");
-
-    using var scope = app.Services.CreateScope();
-
-    var services = scope.ServiceProvider;
-
-    var dbContext =
-        services.GetRequiredService<ApplicationDbContext>();
-    app.Logger.LogInformation("Starting database migration...");
-    await dbContext.Database.MigrateAsync();
-
-    await SeedData.InitializeAsync(
-        services,
-        builder.Configuration);
-
-    app.Logger.LogInformation("Migration completed.");
-
+    await using var scope = app.Services.CreateAsyncScope();
+    var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+    app.Logger.LogInformation("Starting migration and seeding.");
+    await db.Database.MigrateAsync();
+    app.Logger.LogInformation("Migration and seeding completed.");
     return;
 }
 
-
 app.Run();
-
-internal sealed record HealthResponse(
-    string Status,
-    string Service,
-    DateTime TimestampUtc,
-    HealthChecks Checks
-);
-
-internal sealed record HealthChecks(
-    HealthCheckResult Api,
-    HealthCheckResult Database
-);
-
-internal sealed record HealthCheckResult(string Status);
-
-
