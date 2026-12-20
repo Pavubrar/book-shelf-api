@@ -1,0 +1,150 @@
+"""One controlled operation per invocation. Traffic changes are confined to this lab."""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+SUB = 'f1c89731-86b0-4cd4-bd2d-f2347c1d62d2'
+RG = 'rg-migration-dev'
+APP = 'api-migration'
+PROBE = 'job-api-health'
+REPO = 'acrbooks8520acaa4d.azurecr.io/bookshelf-api@'
+TARGET = ['-g', RG, '-n', APP]
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def az(*args):
+    output = subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json'],
+                                     text=True, timeout=300)
+    return json.loads(output) if output.strip() else None
+
+
+def app():
+    return az('containerapp', 'show', *TARGET)
+
+
+def revision(name):
+    return az('containerapp', 'revision', 'show', *TARGET, '--revision', name)['properties']
+
+
+def weights():
+    props = app()['properties']
+    ingress = props['configuration']['ingress']
+    check(not ingress['external'], 'Unexpected public ingress')
+    check(props['configuration']['activeRevisionsMode'].lower() == 'multiple', 'Need multiple revision mode')
+    return {(props['latestReadyRevisionName'] if row.get('latestRevision') else row['revisionName']): row['weight']
+            for row in ingress['traffic'] if row.get('weight')}
+
+
+def split(mapping):
+    check(sum(mapping.values()) == 100, 'Bad traffic total')
+    print('Requesting weights', mapping, flush=True)
+    az('containerapp', 'ingress', 'traffic', 'set', *TARGET,
+       '--revision-weight', *[f'{name}={weight}' for name, weight in mapping.items()])
+    for _ in range(12):
+        if weights() == mapping:
+            return
+        time.sleep(5)
+    raise RuntimeError('Traffic did not converge')
+
+
+def smoke(name):
+    # Execute inside the private environment. No broadening of network access.
+    host = revision(name)['fqdn']
+    check(host.startswith(name + '.') and host.endswith('.azurecontainerapps.io'), 'Unexpected revision hostname')
+    job = az('containerapp', 'job', 'show', '-g', RG, '-n', PROBE)
+    container = job['properties']['template']['containers'][0]
+    check(container['name'] == 'check' and container['command'] == ['curl'], 'Unexpected probe')
+    urls = ['https://' + host + path for path in ['/live', '/health', '/health/db']]
+    overrides = {k: container[k] for k in ('name', 'image', 'resources', 'command')}
+    overrides['args'] = ['--fail-early', '--fail', '--silent', '--show-error', '--location',
+                         '--max-redirs', '0', '--max-time', '15', '--retry', '1', *urls]
+    started = az('rest', '--method', 'post', '--url',
+                 'https://management.azure.com' + job['id'] + '/start?api-version=2025-01-01',
+                 '--body', json.dumps({'containers': [overrides]}), '--headers', 'Content-Type=application/json')
+    execution = started['name']
+    print('Private smoke', name, execution, flush=True)
+    for _ in range(36):
+        time.sleep(5)
+        state = az('containerapp', 'job', 'execution', 'show', '-g', RG, '-n', PROBE,
+                   '--job-execution-name', execution)['properties']['status']
+        if state == 'Succeeded':
+            return
+        check(state in ('Running', 'Processing', 'Pending', 'Starting'), 'Probe failed: ' + state)
+    raise RuntimeError('Timed out waiting for ' + execution)
+
+
+def sample(candidate):
+    # Small lab threshold. Missing measurements must not silently pass.
+    rid = app()['id']
+    for _ in range(8):
+        time.sleep(30)
+        data = az('monitor', 'metrics', 'list', '--resource', rid, '--metric', 'Requests',
+                  '--interval', '1m', '--aggregation', 'Total', '--offset', '10m',
+                  '--filter', f"revisionName eq '{candidate}' and statusCodeCategory eq '*'")
+        counts = {}
+        for series in data['value'][0]['timeseries']:
+            labels = {m['name']['value'].lower(): m['value'] for m in series.get('metadatavalues', series.get('metadataValues', []))}
+            category = labels.get('statuscodecategory', '').lower()
+            check(category in ('1xx','2xx','3xx','4xx','5xx'), 'Unrecognized status dimension')
+            counts[category] = counts.get(category, 0) + sum(x.get('total') or 0 for x in series['data'])
+        print('Azure Monitor requests', candidate, counts, flush=True)
+        check(not counts.get('5xx'), 'Canary returned HTTP 5xx')
+        if counts.get('2xx', 0) >= 3:
+            return
+    raise RuntimeError('Insufficient candidate metrics. Check the revision dashboard before retrying.')
+
+
+def main(action):
+    check(az('account', 'show', '--query', 'id') == SUB, 'Wrong subscription')
+    run = os.environ['BUILD_BUILDID']
+    check(run.isdigit(), 'Expected numeric build ID')
+    candidate = APP + '--b' + run
+    image = os.getenv('IMAGE', '')
+    stable = os.getenv('STABLE', '')
+    if action != 'rollback':
+        check(re.fullmatch(re.escape(REPO) + r'sha256:[0-9a-f]{64}', image), 'Invalid artifact digest')
+    current = weights()
+    if action == 'baseline':
+        check(len(current) == 1, 'Existing traffic split needs review')
+        stable = next(iter(current))
+    check(re.fullmatch(APP + '--[a-z0-9-]+', stable) and stable != candidate, 'Missing or unsafe rollback target')
+    check(revision(stable)['active'], 'Previous revision is inactive')
+    if action == 'baseline':
+        check(current == {stable: 100}, 'Expected one stable revision')
+        smoke(stable)
+        print('##vso[task.setvariable variable=stable;isOutput=true]' + stable)
+    elif action == 'canary':
+        check(current == {stable: 100}, 'Traffic changed since baseline')
+        split({stable: 100})
+        rows = app()['properties']['configuration']['ingress']['traffic']
+        check(not any(row.get('latestRevision') and row.get('weight') for row in rows), 'Unpinned latest traffic')
+        az('containerapp', 'update', *TARGET, '--image', image, '--revision-suffix', 'b' + run)
+        check(revision(candidate)['template']['containers'][0]['image'] == image, 'Unexpected candidate image')
+        smoke(candidate)
+        split({stable: 90, candidate: 10})
+        smoke(candidate)
+        sample(candidate)
+    elif action == 'promote':
+        check(current == {stable: 90, candidate: 10}, 'Unexpected traffic split')
+        check(revision(candidate)['template']['containers'][0]['image'] == image, 'Image mismatch')
+        smoke(candidate)
+        sample(candidate)
+        split({candidate: 100})
+        smoke(candidate)
+    elif action == 'rollback':
+        check(set(current) <= {stable, candidate}, 'Unexpected revision. Escalate before changing traffic.')
+        split({stable: 100})
+        smoke(stable)
+    else:
+        raise ValueError(action)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

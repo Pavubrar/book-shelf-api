@@ -15,6 +15,8 @@ stages:
   jobs:
   - job: Verify
     steps:
+    - bash: python3 -B scripts/test_rollout.py
+      displayName: Check traffic and rollback logic offline
     - task: UseDotNet@2
       inputs:
         packageType: sdk
@@ -59,3 +61,111 @@ stages:
         displayName: Record source commit, build ID and immutable image
       - publish: $(Build.ArtifactStagingDirectory)/evidence
         artifact: release-evidence
+
+# Keep the lock across every job in CanaryRelease, including the promotion decision.
+- ${{ if eq(parameters.mode, 'release') }}:
+  - stage: ApproveRelease
+    dependsOn: Build
+    condition: and(succeeded(), eq(dependencies.Build.result, 'Succeeded'), eq(variables['Build.SourceBranch'], 'refs/heads/docker-container-testing'))
+    jobs:
+    - job: Review
+      pool: server
+      timeoutInMinutes: 35
+      steps:
+      - task: ManualValidation@1
+        timeoutInMinutes: 30
+        inputs:
+          notifyUsers: ''
+          instructions: Review release-evidence, test results, SQL compatibility, healthy baseline and rollback target. Resume to migrate and expose up to 10 percent to this build.
+          onTimeout: reject
+
+  - stage: CanaryRelease
+    dependsOn: [Build, ApproveRelease]
+    condition: and(succeeded(), eq(dependencies.ApproveRelease.result, 'Succeeded'), eq(dependencies.Build.result, 'Succeeded'), eq(variables['Build.SourceBranch'], 'refs/heads/docker-container-testing'))
+    lockBehavior: sequential
+    variables:
+      image: $[ stageDependencies.Build.Push.outputs['Publish.image'] ]
+    jobs:
+    - job: Baseline
+      steps:
+      - task: AzureCLI@2
+        name: Capture
+        inputs:
+          azureSubscription: Book-App-Connection
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: python3 scripts/rollout.py baseline
+        env:
+          IMAGE: $(image)
+    - deployment: Canary
+      dependsOn: Baseline
+      environment: terraform-dev-approval
+      timeoutInMinutes: 35
+      variables:
+        stable: $[ dependencies.Baseline.outputs['Capture.stable'] ]
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - download: none
+            - checkout: self
+            - task: AzureCLI@2
+              displayName: Migrate database and wait for this execution
+              inputs:
+                azureSubscription: Book-App-Connection
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: bash scripts/migrate-aca.sh "$IMAGE"
+              env:
+                IMAGE: $(image)
+            - task: AzureCLI@2
+              displayName: Pin baseline, probe candidate, shift 10 percent and inspect Azure Monitor
+              inputs:
+                azureSubscription: Book-App-Connection
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: python3 scripts/rollout.py canary
+              env:
+                IMAGE: $(image)
+                STABLE: $(stable)
+    - job: ReviewCanary
+      dependsOn: Canary
+      condition: and(succeeded(), eq(dependencies.Canary.result, 'Succeeded'))
+      pool: server
+      timeoutInMinutes: 20
+      steps:
+      - task: ManualValidation@1
+        timeoutInMinutes: 15
+        inputs:
+          notifyUsers: ''
+          instructions: Check revision health, smoke results, request volume and 5xx by revision. Resume for 100 percent. Reject to restore the baseline.
+          onTimeout: reject
+    - job: Promote
+      dependsOn: [Baseline, ReviewCanary]
+      condition: and(succeeded(), eq(dependencies.ReviewCanary.result, 'Succeeded'))
+      variables:
+        stable: $[ dependencies.Baseline.outputs['Capture.stable'] ]
+      steps:
+      - task: AzureCLI@2
+        inputs:
+          azureSubscription: Book-App-Connection
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: python3 scripts/rollout.py promote
+        env:
+          IMAGE: $(image)
+          STABLE: $(stable)
+    - job: RestoreTraffic
+      dependsOn: [Baseline, Canary, ReviewCanary, Promote]
+      condition: and(always(), eq(dependencies.Baseline.result, 'Succeeded'), ne(dependencies.Promote.result, 'Succeeded'))
+      variables:
+        stable: $[ dependencies.Baseline.outputs['Capture.stable'] ]
+      steps:
+      - task: AzureCLI@2
+        inputs:
+          azureSubscription: Book-App-Connection
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: python3 scripts/rollout.py rollback
+        env:
+          STABLE: $(stable)
