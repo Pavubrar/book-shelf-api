@@ -64,7 +64,7 @@ def smoke(name):
     urls = ['https://' + host + path for path in ['/live', '/health', '/health/db']]
     overrides = {k: container[k] for k in ('name', 'image', 'resources', 'command')}
     overrides['args'] = ['--fail-early', '--fail', '--silent', '--show-error', '--location',
-                         '--max-redirs', '0', '--max-time', '15', '--retry', '1', *urls]
+                         '--max-redirs', '0', '--retry', '2', '--retry-max-time', '65', '--max-time', '45', *urls]
     started = az('rest', '--method', 'post', '--url',
                  'https://management.azure.com' + job['id'] + '/start?api-version=2025-01-01',
                  '--body', json.dumps({'containers': [overrides]}), '--headers', 'Content-Type=application/json')

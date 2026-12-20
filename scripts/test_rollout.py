@@ -24,7 +24,13 @@ class ReleaseTests(unittest.TestCase):
         self.weights.return_value = {stable:100}
 
     def test_candidate_is_checked_before_ten_percent(self):
+        events = []
+        self.smoke.side_effect = lambda name: events.append(('probe', name))
+        self.split.side_effect = lambda weights: events.append(('route', weights))
         r.main('canary')
+        self.assertEqual(events, [
+            ('route', {stable:100}), ('probe', candidate),
+            ('route', {stable:90,candidate:10}), ('probe', candidate)])
         self.assertEqual([call.args[0] for call in self.split.call_args_list],
                          [{stable:100},{stable:90,candidate:10}])
         self.sample.assert_called_once_with(candidate)
