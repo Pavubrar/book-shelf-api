@@ -1,8 +1,11 @@
-trigger:
-  branches:
-    include:
-      - docker-container-testing
-      - feature/testing-idempotency
+trigger: none
+pr: none
+parameters:
+- name: mode
+  displayName: Stop after tests, publish a build, or request a gated release
+  type: string
+  default: test
+  values: [test, build, release]
 
 pool:
   vmImage: ubuntu-latest
@@ -16,61 +19,43 @@ stages:
       inputs:
         packageType: sdk
         version: '9.x'
+    - bash: |
+        set -euo pipefail
+        dotnet restore BookShelf.Api.sln
+        dotnet build book-shelf-api.sln --no-restore -c Release
+      displayName: Restore and compile the solution
     - task: DotNetCoreCLI@2
-      displayName: Test API and SQL Server migrations
+      displayName: Unit and disposable SQL integration tests
       inputs:
         command: test
         projects: book-shelf-api.sln
-        arguments: '--configuration Release --collect:"XPlat Code Coverage"'
+        arguments: '--no-build --configuration Release --collect:"XPlat Code Coverage"'
         publishTestResults: true
       env:
         RUN_SQL_TESTS: '1'
     - task: PublishCodeCoverageResults@2
       inputs:
         summaryFileLocation: '$(Agent.TempDirectory)/**/coverage.cobertura.xml'
+        failIfCoverageEmpty: true
 
-- stage: Build
-  dependsOn: Test
-  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/docker-container-testing'))
-  jobs:
-  - job: Push
-    steps:
-    - task: Docker@2
-      inputs:
-        command: buildAndPush
-        repository: bookshelf-api
-        dockerfile: Dockerfile
-        containerRegistry: vn-sc-acr-bookshelf
-        tags: '$(Build.BuildId)'
-
-- stage: Migrate
-  dependsOn: Build
-  condition: and(succeeded(), eq(dependencies.Build.result, 'Succeeded'))
-  jobs:
-  - job: RunMigration
-    timeoutInMinutes: 15
-    steps:
-    - task: AzureCLI@2
-      inputs:
-        azureSubscription: Book-App-Connection
-        scriptType: bash
-        scriptLocation: scriptPath
-        scriptPath: scripts/migrate-aca.sh
-        arguments: 'bookshelfacr2026.azurecr.io/bookshelf-api:$(Build.BuildId)'
-
-- stage: Deploy
-  dependsOn: Migrate
-  condition: and(succeeded(), eq(dependencies.Migrate.result, 'Succeeded'))
-  jobs:
-  - job: DeployApi
-    steps:
-    - task: AzureCLI@2
-      inputs:
-        azureSubscription: Book-App-Connection
-        scriptType: bash
-        scriptLocation: inlineScript
-        inlineScript: |
+- ${{ if ne(parameters.mode, 'test') }}:
+  - stage: Build
+    dependsOn: Test
+    condition: and(succeeded(), eq(dependencies.Test.result, 'Succeeded'), eq(variables['Build.Reason'], 'Manual'))
+    jobs:
+    - job: Push
+      steps:
+      - task: AzureCLI@2
+        name: Publish
+        inputs:
+          azureSubscription: Book-App-Connection
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: bash scripts/publish-lab.sh "$(Build.BuildId)"
+      - bash: |
           set -euo pipefail
-          az containerapp update --name bookshelf-api-app-v2 \
-            --resource-group rg-bookshelf-aca-dev \
-            --image bookshelfacr2026.azurecr.io/bookshelf-api:$(Build.BuildId) --output none
+          mkdir -p "$(Build.ArtifactStagingDirectory)/evidence"
+          printf '%s\n' "commit=$(Build.SourceVersion)" "run=$(Build.BuildId)" "image=$(Publish.image)" > "$(Build.ArtifactStagingDirectory)/evidence/release.txt"
+        displayName: Record source commit, build ID and immutable image
+      - publish: $(Build.ArtifactStagingDirectory)/evidence
+        artifact: release-evidence

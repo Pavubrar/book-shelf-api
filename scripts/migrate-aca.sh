@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-job=(--name bookshelf-db-migration-v2 --resource-group rg-bookshelf-aca-dev)
-execution=$(az containerapp job start "${job[@]}" --image "${1:?Missing build image}" --query name -o tsv)
+job=(--name job-migration --resource-group rg-migration-dev)
+execution=$(az containerapp job start "${job[@]}" --container-name job --image "${1:?Missing build image}" --query name -o tsv)
 [[ -n "$execution" ]] || { echo "Missing migration execution ID" >&2; exit 1; }
 
 for ((attempt=1; attempt<=60; attempt++)); do

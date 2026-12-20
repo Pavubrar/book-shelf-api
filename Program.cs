@@ -47,6 +47,18 @@ builder.Services
     .AddSignInManager<SignInManager<AppUser>>()
     .AddDefaultTokenProviders();
 
+// The short-lived migration process never needs the API signing key.
+if (runMigrations)
+{
+    await using var migrator = builder.Build();
+    await using var scope = migrator.Services.CreateAsyncScope();
+    var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+    migrator.Logger.LogInformation("Starting migration and seeding.");
+    await db.Database.MigrateAsync();
+    migrator.Logger.LogInformation("Migration and seeding completed.");
+    return;
+}
+
 var jwtKey = builder.Configuration["Jwt:Key"]
              ?? throw new InvalidOperationException("JWT signing key is missing.");
 var signingKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey));
@@ -159,15 +171,5 @@ app.UseStaticFiles();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
-
-if (runMigrations)
-{
-    await using var scope = app.Services.CreateAsyncScope();
-    var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-    app.Logger.LogInformation("Starting migration and seeding.");
-    await db.Database.MigrateAsync();
-    app.Logger.LogInformation("Migration and seeding completed.");
-    return;
-}
 
 app.Run();
