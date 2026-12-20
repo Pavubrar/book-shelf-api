@@ -21,7 +21,7 @@ stages:
         version: '9.x'
     - bash: |
         set -euo pipefail
-        dotnet restore BookShelf.Api.sln
+        dotnet restore book-shelf-api.sln
         dotnet build book-shelf-api.sln --no-restore -c Release
       displayName: Restore and compile the solution
     - task: DotNetCoreCLI@2
