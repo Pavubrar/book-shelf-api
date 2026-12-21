@@ -17,6 +17,8 @@ stages:
     steps:
     - bash: python3 -B scripts/test_rollout.py
       displayName: Check traffic and rollback logic offline
+    - bash: python3 -B scripts/test_migrate_aca.py -v
+      displayName: Verify migration template and execution handling offline
     - task: UseDotNet@2
       inputs:
         packageType: sdk
