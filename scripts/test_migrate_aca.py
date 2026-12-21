@@ -53,7 +53,9 @@ class MigrationTests(unittest.TestCase):
                 {"name": "AZURE_CLIENT_ID", "value": "test-identity"},
             ],
         }
-        self.template = {"containers": [self.container], "volumes": []}
+        self.container.update(imageType="CloudBuild", probes=[])
+        self.container["resources"]["ephemeralStorage"] = ""
+        self.template = {"containers": [self.container], "volumes": [], "initContainers": None}
 
     def launch(self, image=IMAGE, result="Succeeded"):
         env = dict(os.environ, PATH=str(self.root)+os.pathsep+os.environ["PATH"],
@@ -62,11 +64,15 @@ class MigrationTests(unittest.TestCase):
         return subprocess.run(["bash", str(SCRIPT.resolve()), image], cwd=self.root,
                               env=env, capture_output=True, text=True, timeout=10)
 
-    def test_only_image_changes(self):
+    def test_execution_preserves_required_settings_and_omits_job_only_fields(self):
         run = self.launch()
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.container["image"] = IMAGE
-        self.assertEqual(json.loads(self.submitted.read_text()), self.template)
+        expected = {"containers": [{
+            "image": IMAGE, "name": "job", "args": ["migrate"],
+            "resources": {"cpu": 0.25, "memory": "0.5Gi"},
+            "env": self.container["env"],
+        }]}
+        self.assertEqual(json.loads(self.submitted.read_text()), expected)
         self.assertIn("job-migration-this-run: Succeeded", run.stdout)
 
     def test_missing_required_setting_blocks_start(self):
@@ -76,6 +82,14 @@ class MigrationTests(unittest.TestCase):
                 self.assertNotEqual(self.launch().returncode, 0)
                 self.assertFalse(self.submitted.exists())
                 self.container["env"].append(item)
+
+    def test_unsupported_dependencies_block_start(self):
+        for key in ("volumes", "initContainers"):
+            with self.subTest(field=key):
+                self.template[key] = [{"name": "required"}]
+                self.assertNotEqual(self.launch().returncode, 0)
+                self.assertFalse(self.submitted.exists())
+                self.template[key] = []
 
     def test_disabled_migrations_block_start(self):
         self.container["env"][0]["value"] = "false"

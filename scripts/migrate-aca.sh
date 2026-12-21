@@ -3,7 +3,7 @@ set -euo pipefail
 job=(--name job-migration --resource-group rg-migration-dev)
 image=${1:?Missing build image}
 [[ $image =~ ^acrbooks8520acaa4d\.azurecr\.io/bookshelf-api@sha256:[0-9a-f]{64}$ ]] || exit 1
-# Start overrides replace the job template. Preserve configuration and change only the image.
+# Start overrides replace the job template. Project the job onto the execution API schema.
 umask 077
 body=$(mktemp)
 trap 'rm -f "$body"' EXIT
@@ -20,8 +20,15 @@ container = containers[0]
 env = {item["name"]: item.get("value") or item.get("secretRef") for item in container.get("env", [])}
 if env.get("RunMigrations") != "true" or not all(env.get(k) for k in ("ConnectionStrings__DefaultConnection", "AZURE_CLIENT_ID")):
     sys.exit("Migration configuration missing or disabled")
-container["image"] = sys.argv[1]
-json.dump(template, sys.stdout)
+# This lab supports a single migration container with no volume or init dependencies.
+if template.get("volumes") or template.get("initContainers") or container.get("volumeMounts"):
+    sys.exit("Review migration job dependencies before overriding its template")
+execution = {k: container[k] for k in ("name", "args", "command") if container.get(k) is not None}
+execution["image"] = sys.argv[1]
+execution["resources"] = {k: container["resources"][k] for k in ("cpu", "memory")}
+execution["env"] = [{k: v for k, v in item.items() if k in ("name", "value", "secretRef") and v is not None}
+                    for item in container["env"]]
+json.dump({"containers": [execution]}, sys.stdout)
 ' "$image" > "$body"
 execution=$(az rest --method post --url "https://management.azure.com$id/start?api-version=2025-01-01" \
   --headers Content-Type=application/json --body "@$body" --query name -o tsv)
