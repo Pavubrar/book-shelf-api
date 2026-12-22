@@ -1,4 +1,5 @@
 """One controlled operation per invocation. Traffic changes are confined to this lab."""
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -54,7 +55,7 @@ def split(mapping):
     raise RuntimeError('Traffic did not converge')
 
 
-def smoke(name):
+def smoke(name, *, synthetic=False):
     # Execute inside the private environment. No broadening of network access.
     host = revision(name)['fqdn']
     check(host.startswith(name + '.') and host.endswith('.azurecontainerapps.io'), 'Unexpected revision hostname')
@@ -65,6 +66,12 @@ def smoke(name):
     overrides = {k: container[k] for k in ('name', 'image', 'resources', 'command')}
     overrides['args'] = ['--fail-early', '--fail', '--silent', '--show-error', '--location',
                          '--max-redirs', '0', '--retry', '2', '--retry-max-time', '65', '--max-time', '45', *urls]
+    if synthetic:
+        # Curl expands the range inside the private job. Only GET the lightweight health route.
+        overrides['args'] += ['--next', '--fail', '--silent', '--show-error',
+                              '--location', '--max-redirs', '0', '--rate', '2/s',
+                              '--max-time', '5', 'https://' + host + '/health?synthetic=[01-10]']
+        print('Synthetic check:', name, '10 direct GETs, max 2/s, no traffic change', flush=True)
     started = az('rest', '--method', 'post', '--url',
                  'https://management.azure.com' + job['id'] + '/start?api-version=2025-01-01',
                  '--body', json.dumps({'containers': [overrides]}), '--headers', 'Content-Type=application/json')
@@ -74,31 +81,45 @@ def smoke(name):
         time.sleep(5)
         state = az('containerapp', 'job', 'execution', 'show', '-g', RG, '-n', PROBE,
                    '--job-execution-name', execution)['properties']['status']
+        print('Health execution', execution, state, flush=True)
         if state == 'Succeeded':
             return
         check(state in ('Running', 'Processing', 'Pending', 'Starting'), 'Probe failed: ' + state)
     raise RuntimeError('Timed out waiting for ' + execution)
 
 
-def sample(candidate):
+def sample(candidate, since):
     # Small lab threshold. Missing measurements must not silently pass.
     rid = app()['id']
-    for _ in range(8):
+    for attempt in range(1, 9):
         time.sleep(30)
         data = az('monitor', 'metrics', 'list', '--resource', rid, '--metric', 'Requests',
                   '--interval', '1m', '--aggregation', 'Total', '--offset', '10m',
                   '--filter', f"revisionName eq '{candidate}' and statusCodeCategory eq '*'")
         counts = {}
+        fresh = 0
         for series in data['value'][0]['timeseries']:
             labels = {m['name']['value'].lower(): m['value'] for m in series.get('metadatavalues', series.get('metadataValues', []))}
             category = labels.get('statuscodecategory', '').lower()
             check(category in ('1xx','2xx','3xx','4xx','5xx'), 'Unrecognized status dimension')
+            # Use full 10m for errors, only this verification window for successes.
+            if category == '2xx':
+                fresh += sum(point.get('total') or 0 for point in series['data']
+                             if datetime.fromisoformat(point['timeStamp'].replace('Z', '+00:00')) >= since)
             counts[category] = counts.get(category, 0) + sum(x.get('total') or 0 for x in series['data'])
-        print('Azure Monitor requests', candidate, counts, flush=True)
+        print('Azure Monitor requests', candidate, f'poll={attempt}/8', '10m totals=', counts,
+              f'fresh2xx={fresh}/3', 'since', since.isoformat(), flush=True)
         check(not counts.get('5xx'), 'Canary returned HTTP 5xx')
-        if counts.get('2xx', 0) >= 3:
+        if fresh >= 3:
             return
     raise RuntimeError('Insufficient candidate metrics. Check the revision dashboard before retrying.')
+
+
+def verify_candidate(candidate):
+    # Azure Monitor aggregates by minute. Do not reuse earlier review-window buckets.
+    since = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    smoke(candidate, synthetic=True)
+    sample(candidate, since)
 
 
 def main(action):
@@ -129,13 +150,12 @@ def main(action):
         check(revision(candidate)['template']['containers'][0]['image'] == image, 'Unexpected candidate image')
         smoke(candidate)
         split({stable: 90, candidate: 10})
-        smoke(candidate)
-        sample(candidate)
+        verify_candidate(candidate)
     elif action == 'promote':
         check(current == {stable: 90, candidate: 10}, 'Unexpected traffic split')
         check(revision(candidate)['template']['containers'][0]['image'] == image, 'Image mismatch')
-        smoke(candidate)
-        sample(candidate)
+        verify_candidate(candidate)
+        check(weights() == {stable: 90, candidate: 10}, 'Traffic changed during observation')
         split({candidate: 100})
         smoke(candidate)
     elif action == 'rollback':

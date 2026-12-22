@@ -1,4 +1,6 @@
 """Offline checks only. No Azure writes or network calls."""
+import json
+from datetime import datetime, timezone
 import os
 import unittest
 from unittest.mock import patch
@@ -25,7 +27,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_candidate_is_checked_before_ten_percent(self):
         events = []
-        self.smoke.side_effect = lambda name: events.append(('probe', name))
+        self.smoke.side_effect = lambda name, **kw: events.append(('probe', name))
         self.split.side_effect = lambda weights: events.append(('route', weights))
         r.main('canary')
         self.assertEqual(events, [
@@ -33,7 +35,8 @@ class ReleaseTests(unittest.TestCase):
             ('route', {stable:90,candidate:10}), ('probe', candidate)])
         self.assertEqual([call.args[0] for call in self.split.call_args_list],
                          [{stable:100},{stable:90,candidate:10}])
-        self.sample.assert_called_once_with(candidate)
+        self.sample.assert_called_once()
+        self.smoke.assert_called_with(candidate, synthetic=True)
 
     def test_failed_smoke_leaves_stable_pinned(self):
         self.smoke.side_effect = RuntimeError('503')
@@ -65,9 +68,26 @@ class ReleaseTests(unittest.TestCase):
         self.split.assert_not_called()
 
 
+    def test_insufficient_evidence_never_promotes(self):
+        self.weights.return_value = {stable:90, candidate:10}
+        self.sample.side_effect = RuntimeError('Insufficient')
+        with self.assertRaisesRegex(RuntimeError, 'Insufficient'):
+            r.main('promote')
+        self.smoke.assert_called_once_with(candidate, synthetic=True)
+        self.split.assert_not_called()
+
+    def test_routing_change_during_wait_blocks_write(self):
+        self.weights.side_effect = [{stable:90, candidate:10}, {stable:100}]
+        with self.assertRaisesRegex(RuntimeError, 'Traffic changed'):
+            r.main('promote')
+        self.split.assert_not_called()
+
+
 class MetricsTests(unittest.TestCase):
+    since = datetime(2026, 12, 22, 3, 34, tzinfo=timezone.utc)
+
     def metrics(self, category, total):
-        return {'value':[{'timeseries':[{'metadatavalues':[{'name':{'value':'statusCodeCategory'},'value':category}], 'data':[{'total': total}]}]}]}
+        return {'value':[{'timeseries':[{'metadatavalues':[{'name':{'value':'statusCodeCategory'},'value':category}], 'data':[{'total': total, 'timeStamp': self.since.isoformat()}]}]}]}
 
     @patch('rollout.time.sleep')
     @patch('rollout.app', return_value={'id':'fake'})
@@ -75,12 +95,48 @@ class MetricsTests(unittest.TestCase):
     def test_metrics_gate(self, az, app, sleep):
         az.return_value = self.metrics('5xx',1)
         with self.assertRaisesRegex(RuntimeError,'5xx'):
-            r.sample(candidate)
+            r.sample(candidate, self.since)
         az.return_value = {'value':[{'timeseries':[]}]}
         with self.assertRaisesRegex(RuntimeError,'Insufficient'):
-            r.sample(candidate)
+            r.sample(candidate, self.since)
         az.return_value = self.metrics('2xx',3)
-        r.sample(candidate)
+        r.sample(candidate, self.since)
+
+
+    @patch('rollout.time.sleep')
+    @patch('rollout.app', return_value={'id':'fake'})
+    @patch('rollout.az')
+    def test_delayed_metrics_recover(self, az, app, sleep):
+        az.side_effect = [{'value':[{'timeseries':[]}]}, self.metrics('2xx',0),
+                          self.metrics('2xx',2), self.metrics('2xx',3)]
+        r.sample(candidate, self.since)
+        self.assertEqual(az.call_count, 4)
+
+    @patch('rollout.time.sleep')
+    @patch('rollout.app', return_value={'id':'fake'})
+    @patch('rollout.az')
+    def test_two_repeated_successes_and_old_bucket_are_insufficient(self, az, app, sleep):
+        az.return_value = self.metrics('2xx',2)
+        az.return_value['value'][0]['timeseries'][0]['data'].append(
+            {'total': 10, 'timeStamp': '2026-12-22T03:30:00Z'})
+        with self.assertRaisesRegex(RuntimeError, 'Insufficient'):
+            r.sample(candidate, self.since)
+        self.assertEqual(az.call_count, 8)
+
+    @patch('rollout.time.sleep')
+    @patch('rollout.revision', return_value={'fqdn': candidate+'.internal.example.azurecontainerapps.io'})
+    @patch('rollout.az')
+    def test_private_synthetic_request_shape(self, az, revision, sleep):
+        container = dict(name='check', command=['curl'], resources={}, image='curl')
+        az.side_effect = [{'id':'job', 'properties':{'template':{'containers':[container]}}},
+                          {'name':'probe'}, {'properties':{'status':'Succeeded'}}]
+        r.smoke(candidate, synthetic=True)
+        request = az.call_args_list[1].args
+        args = json.loads(request[request.index('--body')+1])['containers'][0]['args']
+        self.assertEqual(args[-1], 'https://'+revision.return_value['fqdn']+'/health?synthetic=[01-10]')
+        self.assertIn('--fail-early', args)
+        self.assertIn('2/s', args)
+        self.assertIn('--fail', args[args.index('--next')+1:])
 
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ stages:
   jobs:
   - job: Verify
     steps:
-    - bash: python3 -B scripts/test_rollout.py
+    - bash: python3 -B scripts/test_rollout.py -v
       displayName: Check traffic and rollback logic offline
     - bash: python3 -B scripts/test_migrate_aca.py -v
       displayName: Verify migration template and execution handling offline
@@ -96,7 +96,7 @@ stages:
           azureSubscription: Book-App-Connection
           scriptType: bash
           scriptLocation: inlineScript
-          inlineScript: python3 scripts/rollout.py baseline
+          inlineScript: python3 -u scripts/rollout.py baseline
         env:
           IMAGE: $(image)
     - deployment: Canary
@@ -126,7 +126,7 @@ stages:
                 azureSubscription: Book-App-Connection
                 scriptType: bash
                 scriptLocation: inlineScript
-                inlineScript: python3 scripts/rollout.py canary
+                inlineScript: python3 -u scripts/rollout.py canary
               env:
                 IMAGE: $(image)
                 STABLE: $(stable)
@@ -149,11 +149,12 @@ stages:
         stable: $[ dependencies.Baseline.outputs['Capture.stable'] ]
       steps:
       - task: AzureCLI@2
+        displayName: Verify fresh synthetic requests, promote and probe
         inputs:
           azureSubscription: Book-App-Connection
           scriptType: bash
           scriptLocation: inlineScript
-          inlineScript: python3 scripts/rollout.py promote
+          inlineScript: python3 -u scripts/rollout.py promote
         env:
           IMAGE: $(image)
           STABLE: $(stable)
@@ -164,10 +165,11 @@ stages:
         stable: $[ dependencies.Baseline.outputs['Capture.stable'] ]
       steps:
       - task: AzureCLI@2
+        displayName: Restore stable traffic and verify health
         inputs:
           azureSubscription: Book-App-Connection
           scriptType: bash
           scriptLocation: inlineScript
-          inlineScript: python3 scripts/rollout.py rollback
+          inlineScript: python3 -u scripts/rollout.py rollback
         env:
           STABLE: $(stable)
