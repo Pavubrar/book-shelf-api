@@ -133,10 +133,34 @@ class MetricsTests(unittest.TestCase):
         r.smoke(candidate, synthetic=True)
         request = az.call_args_list[1].args
         args = json.loads(request[request.index('--body')+1])['containers'][0]['args']
-        self.assertEqual(args[-1], 'https://'+revision.return_value['fqdn']+'/health?synthetic=[01-10]')
+        self.assertTrue(args[-1].startswith('https://'+revision.return_value['fqdn']+'/health?synthetic=[01-10]&probe='))
         self.assertIn('--fail-early', args)
         self.assertIn('2/s', args)
         self.assertIn('--fail', args[args.index('--next')+1:])
+
+
+class ColdStartTests(unittest.TestCase):
+    def setUp(self):
+        self.info = dict(fqdn=candidate+'.internal.example.azurecontainerapps.io', runningState='ScaledToZero', replicas=0)
+        self.job = {'properties':{'template':{'containers':[dict(name='check',command=['curl'])]}}}
+
+    @patch('rollout.run_probe')
+    def test_startup_has_own_job_then_full_checks(self, probe):
+        with patch('rollout.revision', return_value=self.info), patch('rollout.az', return_value=self.job):
+            r.smoke(candidate, synthetic=True)
+        self.assertEqual(probe.call_count, 2)
+        first, second = (c.args[-1] for c in probe.call_args_list)
+        self.assertIn('/live?probe=', first[-1])
+        self.assertEqual(sum(a.startswith('https://') for a in first), 1)
+        self.assertIn('/health/db?probe=', ' '.join(second))
+        self.assertIn('synthetic=[01-10]', second[-1])
+
+    @patch('rollout.run_probe', side_effect=RuntimeError('cold failure'))
+    def test_startup_failure_stops_verification(self, probe):
+        with patch('rollout.revision', return_value=self.info), patch('rollout.az', return_value=self.job):
+            with self.assertRaisesRegex(RuntimeError, 'cold failure'):
+                r.smoke(candidate)
+        probe.assert_called_once()
 
 
 if __name__ == '__main__':

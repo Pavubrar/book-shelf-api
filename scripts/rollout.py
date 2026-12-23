@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 import sys
 import time
 
@@ -57,21 +58,36 @@ def split(mapping):
 
 def smoke(name, *, synthetic=False):
     # Execute inside the private environment. No broadening of network access.
-    host = revision(name)['fqdn']
+    info = revision(name)
+    host = info['fqdn']
     check(host.startswith(name + '.') and host.endswith('.azurecontainerapps.io'), 'Unexpected revision hostname')
     job = az('containerapp', 'job', 'show', '-g', RG, '-n', PROBE)
     container = job['properties']['template']['containers'][0]
     check(container['name'] == 'check' and container['command'] == ['curl'], 'Unexpected probe')
-    urls = ['https://' + host + path for path in ['/live', '/health', '/health/db']]
-    overrides = {k: container[k] for k in ('name', 'image', 'resources', 'command')}
-    overrides['args'] = ['--fail-early', '--fail', '--silent', '--show-error', '--location',
-                         '--max-redirs', '0', '--retry', '2', '--retry-max-time', '65', '--max-time', '45', *urls]
+    trace = uuid.uuid4().hex[:12]
+    print('Probe', trace, name, 'initial state', info.get('runningState'), flush=True)
+    base = 'https://' + host
+    common = ['--fail-early', '--fail', '--silent', '--show-error', '--location',
+              '--max-redirs', '0', '--write-out', r'probe=%{url_effective} http=%{http_code} elapsed=%{time_total}\n']
+    # A cold revision gets a separate replica budget. Failure still blocks the release.
+    if info.get('runningState') in ('ScaledToZero', 'Activating', 'ScaleToZero') or info.get('replicas') == 0:
+        warm = common + ['--max-time', '95', base + '/live?probe=' + trace + '-start']
+        run_probe(job, container, name, warm)
+    urls = [base + path + '?probe=' + trace for path in ['/live', '/health', '/health/db']]
+    args = common + ['--max-time', '15', *urls]
     if synthetic:
         # Curl expands the range inside the private job. Only GET the lightweight health route.
-        overrides['args'] += ['--next', '--fail', '--silent', '--show-error',
+        args += ['--next', '--fail', '--silent', '--show-error',
                               '--location', '--max-redirs', '0', '--rate', '2/s',
-                              '--max-time', '5', 'https://' + host + '/health?synthetic=[01-10]']
+                              '--max-time', '5', 'https://' + host + '/health?synthetic=[01-10]&probe=' + trace]
         print('Synthetic check:', name, '10 direct GETs, max 2/s, no traffic change', flush=True)
+    run_probe(job, container, name, args)
+
+
+def run_probe(job, container, name, args):
+    overrides = {k: container[k] for k in ('name', 'image', 'resources', 'command')}
+    overrides['args'] = args
+    started_at = time.monotonic()
     started = az('rest', '--method', 'post', '--url',
                  'https://management.azure.com' + job['id'] + '/start?api-version=2025-01-01',
                  '--body', json.dumps({'containers': [overrides]}), '--headers', 'Content-Type=application/json')
@@ -81,10 +97,13 @@ def smoke(name, *, synthetic=False):
         time.sleep(5)
         state = az('containerapp', 'job', 'execution', 'show', '-g', RG, '-n', PROBE,
                    '--job-execution-name', execution)['properties']['status']
-        print('Health execution', execution, state, flush=True)
+        print('Health execution', execution, state, round(time.monotonic()-started_at), 'seconds', flush=True)
         if state == 'Succeeded':
             return
-        check(state in ('Running', 'Processing', 'Pending', 'Starting'), 'Probe failed: ' + state)
+        if state not in ('Running', 'Processing', 'Pending', 'Starting'):
+            print('Inspect immediately: az containerapp job logs show -g', RG, '-n', PROBE,
+                  '--execution', execution, '--container check --tail 20', flush=True)
+            raise RuntimeError(f'Probe {execution} for {name} failed: {state}')
     raise RuntimeError('Timed out waiting for ' + execution)
 
 

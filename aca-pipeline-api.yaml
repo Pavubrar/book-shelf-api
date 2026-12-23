@@ -15,10 +15,33 @@ stages:
   jobs:
   - job: Verify
     steps:
-    - bash: python3 -B scripts/test_rollout.py -v
-      displayName: Check traffic and rollback logic offline
-    - bash: python3 -B scripts/test_migrate_aca.py -v
-      displayName: Verify migration template and execution handling offline
+    - bash: |
+        set -euo pipefail
+        for file in scripts/{rollout.py,migrate-aca.sh,publish-lab.sh,test_rollout.py,test_migrate_aca.py}; do
+          test -s "$file" || { echo "##[error]Missing or empty $file"; exit 1; }
+        done
+        bash -n scripts/migrate-aca.sh
+        bash -n scripts/publish-lab.sh
+        python3 -m venv "$AGENT_TEMPDIRECTORY/test-venv"
+        py="$AGENT_TEMPDIRECTORY/test-venv/bin/python"
+        "$py" -m pip install --quiet pytest==8.4.2 pytest-cov==7.0.0
+        mkdir -p "$AGENT_TEMPDIRECTORY/python-evidence"
+        export COVERAGE_FILE="$AGENT_TEMPDIRECTORY/.coverage"
+        "$py" -B -m pytest -v scripts/test_rollout.py scripts/test_migrate_aca.py \
+          --junitxml="$AGENT_TEMPDIRECTORY/python-tests.xml" --cov=rollout \
+          --cov-report=term-missing --cov-report=xml:"$AGENT_TEMPDIRECTORY/python-evidence/coverage.xml"
+      displayName: Verify release scripts and collect Python coverage
+    - task: PublishTestResults@2
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: JUnit
+        searchFolder: '$(Agent.TempDirectory)'
+        testResultsFiles: python-tests.xml
+        failTaskOnMissingResultsFile: true
+        testRunTitle: Release automation
+    - publish: $(Agent.TempDirectory)/python-evidence
+      artifact: python-coverage
+      condition: succeededOrFailed()
     - task: UseDotNet@2
       inputs:
         packageType: sdk
