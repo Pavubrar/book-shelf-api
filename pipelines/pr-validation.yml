@@ -1,4 +1,4 @@
-trigger: pipelines/pr-validation.yml
+trigger: none
 
 pr:
   branches:
