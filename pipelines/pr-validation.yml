@@ -1,0 +1,22 @@
+trigger: none
+
+pr:
+  branches:
+    include:
+      - develop
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: UseDotNet@2
+    displayName: Install .NET 9 SDK
+    inputs:
+      packageType: sdk
+      version: '9.0.x'
+
+  - script: dotnet restore book-shelf-api.sln
+    displayName: Restore NuGet packages
+
+  - script: dotnet build book-shelf-api.sln --configuration Release --no-restore
+    displayName: Build API solution      
